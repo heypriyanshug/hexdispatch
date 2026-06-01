@@ -1,0 +1,24 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Data and artifacts (spec §5.4: not in git, shipped via GitHub Release)
+data/raw/
+data/clean/
+data/*.parquet
+data/**/*.parquet
+data/*.osm.pbf
+models/*/v*/
+runs/
+bench/k6/out/
+bench/k6/points.json
+
+# Web
+web/node_modules/
+web/.next/
+
+# Local env
+.env
