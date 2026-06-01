@@ -1,0 +1,41 @@
+[project]
+name = "hexdispatch"
+version = "0.1.0"
+description = "Real-time H3 ride dispatch with learned ETAs and demand forecasting"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Priyanshu Gupta" }]
+dependencies = [
+    "redis>=5.0",
+    "h3>=4.1",
+    "numpy>=1.26",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "websockets>=13",
+    "httpx>=0.27",
+    "prometheus-client>=0.20",
+    "holidays>=0.50",
+    "lightgbm>=4.5",            # in-process ETA model in the matcher (CPU inference; GPU training is ml/Dockerfile.gpu)
+    "scipy>=1.11",              # Hungarian assignment (linear_sum_assignment)
+    "tzdata>=2024.1",           # America/New_York on slim images and Windows
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "duckdb>=1.1"]
+data = ["duckdb>=1.1"]
+bench = ["psycopg[binary]>=3.2", "duckdb>=1.1"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["core*", "data*", "gateway*", "workers*", "sim*", "ml*", "eval*", "tools*", "bench*"]
+
+[tool.setuptools.package-data]
+core = ["lua/*.lua"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
