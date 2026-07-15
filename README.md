@@ -1,7 +1,7 @@
 # HexDispatch
 
-**Real-time ride dispatch on Uber's H3 hex grid, with learned ETAs and demand forecasting, measured on
-67 million real New York taxi trips.**
+**Real-time ride dispatch on Uber's H3 hex grid, with learned ETAs and demand forecasting, built on
+67 million real New York taxi trips and tested by replaying sampled peak-hour demand.**
 
 **▶ Recorded demo, no backend needed:** run `cd web && npm install && NEXT_PUBLIC_DEMO=1 npm run dev`, open
 `localhost:3000`, then switch repositioning off and on and watch unserved riders drop.
