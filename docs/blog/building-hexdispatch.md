@@ -1,7 +1,7 @@
 # I built a ride-dispatch engine on Uber's hex grid. Machine learning wasn't the biggest win.
 
-*What I learned replaying 67 million New York taxi trips through a real-time matching system I built from
-scratch: a race condition, a GPU-trained ETA model, and the experiment that surprised me.*
+*What I learned building a real-time matching system from scratch on 67 million New York taxi trips and replaying
+sampled demand through it: a race condition, a GPU-trained ETA model, and the experiment that surprised me.*
 
 ![The HexDispatch console replaying the morning rush on 7 June 2016](../img/hero.jpg)
 
