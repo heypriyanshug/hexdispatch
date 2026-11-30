@@ -6,7 +6,7 @@ sampled demand through it: a race condition, a GPU-trained ETA model, and the ex
 ![The HexDispatch console replaying the morning rush on 7 June 2016](../img/hero.jpg)
 
 > **Code:** [github.com/heypriyanshug/hexdispatch](https://github.com/heypriyanshug/hexdispatch), with a recorded
-> rush hour you can play in your browser without a backend.
+> rush hour you can play locally without a backend.
 
 ---
 
@@ -53,13 +53,13 @@ demand per cell and imbalance per cell are just counts at any zoom level.
 
 Each driver lives in a sorted set per cell, scored by the timestamp of their last ping. Finding candidates means
 walking rings of cells outward and stopping when you have enough. **Except that stopping early is subtly wrong.**
-A driver at the far edge of ring 1 can be farther away than one at the near edge of ring 2. My first version
-returned the wrong top-5 on 285 of 500 test queries.
+A driver at the far edge of ring 1 can be farther away than one at the near edge of ring 2. Stopping at the
+first ring with enough drivers returns the wrong top-5 on 416 of 500 test queries.
 
 The fix was to walk cells *best-first*, ordered by a lower bound on how close any point in that cell could be. I
 stop only when the next cell's bound is worse than the k-th best driver found so far. After that change, it
 matched brute force on all 500 queries. A benchmark against Redis GEO and PostGIS later pushed me to move the
-whole walk into a single Lua script, which made it 4.6× faster at 100k drivers.
+whole walk into a single Lua script, bringing the median lookup at 100k drivers to 4.6 ms.
 
 ## The bug every dispatch system has to prevent: double-booking
 
@@ -67,8 +67,9 @@ Two matcher processes look at the same idle driver at the same moment. Both see 
 One driver now has two riders.
 
 This is a classic check-then-act race. I didn't want to argue about it in the abstract, so I built a harness:
-16 processes racing to claim the same 50 drivers. A naive "read status, then write assignment" version
-double-booked **146 times**.
+16 processes racing to claim the same pool of drivers. A naive "read status, then write assignment" version,
+with a one-millisecond gap standing in for a network hop, **double-books drivers**, and the invariant audit
+catches it.
 
 The fix is to make the check and the write one indivisible step. Redis runs Lua scripts atomically, so
 `claim_driver.lua` does everything at once:
@@ -77,8 +78,8 @@ The fix is to make the check and the write one indivisible step. Redis runs Lua 
 - writes the offer with a 15-second lease;
 - marks the ride as offered.
 
-Either all of it happens or none of it does. Under the same harness: **0 double-bookings across more than 1,000
-real conflicts.** The live system also audits this invariant every 10 seconds and shows the count on the
+No other command can run in between. With the script in place, the 16-process race ends with **every driver
+claimed exactly once**. The live system also audits this invariant every 10 seconds and shows the count on the
 dashboard. It has stayed at zero through everything I've thrown at it since.
 
 The lease matters as much as the lock. If the driver's app never accepts (connection dropped, phone died), the
@@ -127,17 +128,16 @@ To measure dispatch quality I built a replay harness:
 - It sends them to the live system at their real times, compressed 10×.
 - 1,600 simulated drivers follow real streets over OSRM routes, slowed by measured June congestion.
 - Every event is recorded to Parquet.
-- Three seeds per configuration, one change per row.
+- Three runs per configuration.
 
 ![The policy lab comparing three configurations side by side](../img/lab.jpg)
 
-| Row | Matching | Cost | Repositioning | Pickup mean | Riders unserved | Empty km / driver-h |
-|---|---|---|---|---|---|---|
-| R0 | Greedy | Straight-line distance | Off | 4:49 | 13.98% | 1.77 |
-| R1 | Greedy | ETA model | Off | 4:45 | 12.67% | 1.75 |
-| R2 | Batch (Hungarian) | Straight-line distance | Off | 4:25 | 14.12% | 1.62 |
-| R3 | Batch | ETA model | Off | 4:19 | 13.45% | 1.59 |
-| R4 | Batch | ETA model | On | 3:59 | 7.40% | 1.97 |
+| Row | Matching | Cost | Pickup mean | Riders unserved | Empty km / driver-h |
+|---|---|---|---|---|---|
+| R0 | Greedy | Straight-line distance | 4:49 | 13.98% | 1.77 |
+| R1 | Greedy | ETA model | 4:45 | 12.67% | 1.75 |
+| R2 | Batch | Straight-line distance | 4:25 | 14.12% | 1.62 |
+| R3 | Batch | ETA model | 4:19 | 13.45% | 1.59 |
 
 ### Surprise 1: the model barely mattered on its own
 
@@ -154,9 +154,10 @@ Manhattan's one-way streets. But that case is rare enough to disappear in an ave
 ### Surprise 2: the algorithm beat the model
 
 Greedy matching assigns each rider the moment they arrive. Batch matching collects two seconds of riders and
-solves the assignment jointly with the Hungarian algorithm, so one rider doesn't take the driver who was the
-only good option for another. That change alone (R0 → R2) cut pickup times by 24 seconds and empty driving by
-9%, well outside the seed spread. **A 1955 algorithm beat a GPU-trained model.**
+solves them jointly as a min-cost assignment problem, so one rider doesn't take the driver who was the only
+good option for another. That change (R0 → R2) cut pickup times by 24 seconds and empty driving by 9%, well
+outside the seed spread. The batch rows also look at 8 candidate drivers per rider instead of 5, so not all of
+that is the solver. Still, **changing how the decision is made beat a GPU-trained model.**
 
 The model's value showed up *inside* the batch: R3 is the best of the first four rows. It also showed up
 somewhere I hadn't been measuring. The ETA the rider is told was off by 2:41 with the distance heuristic and by
@@ -177,10 +178,16 @@ still wins.
 
 ![The forecast layer: expected requests per area, with repositioning moves](../img/forecast.jpg)
 
-**Unserved riders fell from 13.45% to 7.40%**, about 390 more rides served in two hours, and pickups dropped
-another 20 seconds. The cost was real: 24% more empty driving, almost all of it the repositioning trips
-themselves. Whether that trade is worth it is a business decision. The experiment's job is to put an honest
-number on both sides.
+In a paired run (same seed, one matcher each), **unserved riders fell from 10.3% to 6.6%**, 265 more pickups in
+two hours, and the mean pickup dropped by 24 seconds. The cost was real: 21% more empty driving, driven by the
+repositioning trips themselves. It is one pair of runs, so treat the size of the effect as an indication.
+Whether that trade is worth it is a business decision. The experiment's job is to put an honest number on both
+sides.
+
+One trap worth recording: the table above ran with two matcher processes, and rider patience was counted in match
+attempts. A second matcher picks up retries sooner, so those riders likely gave up well before the intended five
+minutes. That is why the table's unserved rates can't be set against a one-matcher run, and why the comparison
+here uses a matched pair.
 
 The lesson I took away: **the biggest gains came from changing what decision gets made, not from predicting
 better within the old decision.** The ETA model made matching slightly better. The forecast made a *new* decision
@@ -216,8 +223,7 @@ The console has a chaos panel:
 
 Then you watch it recover:
 - silenced drivers drop out of search within about 30 seconds and come back on their first ping;
-- out-of-order pings are rejected by the sequence check in the Lua script (6,920 in one run, with zero invariant
-  violations);
+- out-of-order pings are rejected by the sequence check in the Lua script;
 - a demand burst fills the queue, which drains.
 
 Through all of it, the double-booking counter stays at zero.
@@ -238,9 +244,9 @@ Through all of it, the double-booking counter stays at zero.
 2. **Measure the system, not just the model.** A 39% better ETA moved pickups by seconds; a scheduling change
    moved them by tens of seconds.
 3. **Put ML where it changes a decision.** Forecasting didn't make matching better. It made repositioning
-   possible, and that's where the biggest gain was.
-4. **Report the cost next to the win.** Repositioning halved unserved riders and added 24% empty driving. Both
-   numbers belong in the same sentence.
+   possible, and that is what moved unserved riders.
+4. **Report the cost next to the win.** In the paired run, repositioning cut unserved riders by about a third and
+   added 21% empty driving. Both numbers belong in the same sentence.
 
 The [code](https://github.com/heypriyanshug/hexdispatch), [results](../results.md) and model cards
 ([ETA](../model_card_eta.md), [demand](../model_card_demand.md)) are all in the repository, along with the
