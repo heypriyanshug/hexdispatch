@@ -182,7 +182,7 @@ available while they drive, so an offer on the way wins.
 
 **Protocol (v0).** Tuesday 7 June 2016, 07:00–09:00 (morning peak), a seeded 20% sample of real yellow-cab
 requests at their real pickup times, 1,600 drivers placed at real drop-offs from 06:00–07:00, time compressed
-10×, riders wait up to 5 sim-minutes for a driver, 20 sim-minutes of drain after the window. The full protocol (3 weekdays + 1 weekend day, 3 seeds per row)
+10×, rider patience set as a number of match attempts (5 sim-minutes with one matcher, shorter with more), 20 sim-minutes of drain after the window. The full protocol (3 weekdays + 1 weekend day, 3 seeds per row)
 fills in as runs accumulate.
 """
 
