@@ -11,38 +11,49 @@
 HexDispatch is a working dispatch engine, not a notebook:
 
 - Simulated drivers stream GPS pings into an H3-indexed Redis.
-- Riders are matched in 2-second batches by the Hungarian algorithm on a learned road-time ETA.
+- Riders are matched in 2-second batches, solved as one min-cost assignment on a learned road-time ETA.
 - Every claim on a driver is one atomic Lua script, so no driver is ever double-booked.
 - A demand model forecasts the next 15 minutes per area, and a repositioner moves idle drivers toward the
   shortfall before riders appear.
-- The results come from replaying real 2016 demand through the live system, three seeds per configuration,
-  one change per row.
+- The results come from replaying real 2016 demand through the live system.
 
 ## Results
 
 Tuesday 7 June 2016, 07:00–09:00, 20% of real requests, 1,600 drivers. The ETA model has never seen June.
 Pickup time is the *true* simulated drive time (road time × measured June congestion).
 
-| Row | Matching | Cost | Repositioning | Pickup mean | Riders unserved | Empty km / driver-h |
-|---|---|---|---|---|---|---|
-| R0 | Greedy | Straight-line distance | Off | 4:49 | 13.98% | 1.77 |
-| R1 | Greedy | ETA model | Off | 4:45 | 12.67% | 1.75 |
-| R2 | Batch (Hungarian) | Straight-line distance | Off | 4:25 | 14.12% | 1.62 |
-| R3 | Batch | ETA model | Off | 4:19 | 13.45% | **1.59** |
-| **R4** | **Batch** | **ETA model** | **On** | **3:59** | **7.40%** | 1.97 |
+### Matching and cost (mean of 3 runs)
 
-What the numbers say:
+| Row | Matching | Cost | Pickup mean | Riders unserved | Empty km / driver-h |
+|---|---|---|---|---|---|
+| R0 | Greedy | Straight-line distance | 4:49 | 13.98% | 1.77 |
+| R1 | Greedy | ETA model | 4:45 | 12.67% | 1.75 |
+| R2 | Batch | Straight-line distance | 4:25 | 14.12% | 1.62 |
+| R3 | Batch | ETA model | **4:19** | 13.45% | **1.59** |
 
-1. **Batching is the biggest single win.** Assigning each 2-second batch jointly instead of first-come-first-served
-   cuts pickup time by 8–9% and empty driving by about 9%.
+1. **Batching is the biggest matching win.** Assigning each 2-second batch jointly instead of first-come-first-served
+   cuts mean pickup time by 8–9% and empty driving by about 9%. Batch rows also consider 8 candidate drivers per
+   rider against 5 for greedy, so part of the gain may come from the wider search.
 2. **The learned ETA matters inside a batch, and for honesty.** It roughly halves the error of the pickup time a
    rider is shown (1:22 vs 2:41). It also picks the driver who is closer by road, not by air: in Manhattan,
    47 m away can mean 6 minutes.
 3. **No matching policy fixes unserved riders.** That failure is spatial: idle drivers wait where their last trip
-   ended. **Forecast-driven repositioning nearly halves it** (13.45% → 7.40%, ~390 more rides per run) and
-   takes another 20 s off pickups. The cost is 24% more empty driving.
+   ended.
 
-Seed spreads, latency, and the pickup-estimate error per row: [docs/results.md](docs/results.md).
+### Repositioning (one paired run)
+
+| Same seed, one matcher each | Repositioning off | Repositioning on |
+|---|---|---|
+| Pickup mean | 4:18 | 3:53 |
+| Riders unserved | 10.33% | **6.62%** |
+| Empty km / driver-h | 1.63 | 1.97 |
+
+Forecast-driven repositioning cut unserved riders by about a third (265 more pickups) and took 24 s off the mean
+pickup, for 21% more empty driving. This is a single pair of runs with no spread, so read it as an indication.
+
+The R0–R3 rows ran with two matcher processes. Rider patience is counted in match attempts, so their riders likely
+gave up sooner than the intended 5 sim-minutes, and their unserved rates should not be compared with the
+repositioning runs. Details, seed spreads, latency and pickup-estimate error: [docs/results.md](docs/results.md).
 
 ## How it works
 
@@ -54,9 +65,9 @@ Seed spreads, latency, and the pickup-estimate error per row: [docs/results.md](
   sequence number, so late or reordered pings never move a driver backwards. Nearby search walks rings of cells
   best-first, with a distance bound that makes it exact: top-5 equals brute force on 500/500 queries.
 - **Matching.** A worker reads ride requests from a Redis stream every 2 s. It scores each rider against nearby
-  drivers with OSRM road times corrected by the ETA model, and solves the batch with the Hungarian algorithm
-  (SciPy). It claims drivers atomically: offered → accepted within a 15 s lease → assigned. Lost offers and
-  silent drivers are reaped and re-queued.
+  drivers with OSRM road times corrected by the ETA model, and solves the batch as a min-cost assignment
+  (SciPy `linear_sum_assignment`). It claims drivers atomically: offered → accepted within a 15 s lease →
+  assigned. Lost offers and silent drivers are reaped and re-queued.
 - **Learned ETA.** LightGBM on 1.2M trips, trained on the GPU (CUDA). One feature function is shared by training
   and serving, so they cannot drift apart. June error is 3.08 min against 5.08 min for the best baseline (−39%).
 - **Demand and repositioning.** A Poisson LightGBM forecasts requests per ~5 km² area for the next 15 minutes
@@ -71,17 +82,19 @@ Correctness is tested in CI, and the running system also audits its state every 
 
 | Claim | Evidence |
 |---|---|
-| No driver is ever double-booked | 16 matcher processes racing on 1,000+ real claim conflicts: 0 double-bookings. A naive check-then-set version double-booked 146 times across 50 drivers under the same harness. |
-| Location state stays consistent | Every fresh, available driver is in exactly one cell. Reordered pings are rejected: 6,920 under chaos, 0 violations. |
-| Nearby lookup is correct | Ring search top-5 = brute force on 500/500 queries (285/500 wrong without the distance bound) |
+| No driver is ever double-booked | Tests race 16 processes for the same drivers and assert each driver ends with at most one ride. A naive check-then-set control (with a 1 ms gap between check and write) does double-book, so the test can catch the bug. |
+| Location state stays consistent | Every fresh, available driver is in exactly one cell. A sequence check rejects late pings; a test applies shuffled pings from 4 processes and verifies the highest sequence wins. |
+| Nearby lookup is correct | Ring search top-5 = brute force on 500/500 queries. Stopping at the first ring with enough drivers gets 416/500 wrong. |
 | The system heals itself | Silent drivers leave search within 30 s; offers and trips held by vanished drivers are reclaimed; the simulator survives gateway restarts and laptop sleep |
-| The core is fast, measured fairly | [Benchmarks](docs/benchmarks.md) against Redis GEO and PostGIS on real positions, 1k → 100k drivers. H3 is the fastest writer (24–38k updates/s) and beats Redis GEO lookups at 100k drivers (4.6 ms p50). PostGIS wins pure lookup at high density. |
+| The core is fast, measured fairly | [Benchmarks](docs/benchmarks.md) against Redis GEO and PostGIS on real positions, 1k → 100k drivers. H3 is the fastest writer (24–38k updates/s). At 100k drivers its median lookup beats Redis GEO (4.6 vs 5.7 ms), though its p99 is higher (14.5 vs 11.2 ms). PostGIS wins pure lookup at high density. |
 
 ## Explore the console
 
 | Live | Policy lab |
 |---|---|
 | ![Why this driver: candidates with straight-line distance, OSRM time and model ETA](docs/img/explain.jpg) | ![Comparing R0, R3 and R4 side by side](docs/img/lab.jpg) |
+
+<sub>The R4 run in the policy lab screenshot used a different matcher count from R0 and R3; see [Results](#results).</sub>
 
 - **Live.** Supply, demand, imbalance or the 15-minute forecast per hex at three sizes, with KPIs and the live audit.
   Click any match to see **why that driver** won.
@@ -115,6 +128,7 @@ docker compose --profile ml run --rm train python3 -m ml.eta_train      # GPU (C
 python -m ml.demand_data && docker compose --profile ml run --rm train python3 -m ml.demand_train
 python -m ml.publish && python -m ml.publish --model demand
 docker compose stop sim riders                             # replays need the city to themselves
+# keep the same matcher count for every row: rider patience is counted in match attempts
 python -m sim.replay --policy batch-eta --reposition --reset --seed 1   # one row, one seed (~15 min)
 python -m eval.report --write docs/results.md
 ```
